@@ -1,266 +1,195 @@
 /**
- * STM32F401CCU6 — cooperative timing (no blocking delays)
+ * STM32F401CCU6 — EXTI nesting + timing; motor follows LED active state
  *
  * Hardware:
- *   PB4  — green button to GND, internal pull-up
- *   PB5  — red button to GND, internal pull-up
- *   PA12 — green LED
- *   PA15 — red LED
- *   PA7  — stepper IN1
- *   PA6  — stepper IN2
- *   PA5  — stepper IN3
- *   PA4  — stepper IN4
+ *   PB4  — button → low-priority IRQ  (EXTI4)
+ *   PB5  — button → high-priority IRQ (EXTI9_5)
+ *   PA12 / PA15 — green / red LED
+ *   PA7..PA4 — 28BYJ-48 IN1..IN4 (half-step)
  *
- * Buttons (held) — LEDs use original blink rates from interrupt lesson:
- *   none   → both LEDs blink 5 Hz; motor stop
- *   green  → green blinks ~3 Hz; motor left  @ 5.00 Hz  (500 x100 Hz)
- *   red    → red blinks 10 Hz;   motor right @ 30.00 Hz (3000 x100 Hz)
- *   both   → both LEDs blink 5 Hz; motor left @ 10.00 Hz (1000 x100 Hz)
+ * LED states (restored interrupt lesson):
+ *   Regular: both LEDs blink 5 Hz     (main, HAL_GetTick)
+ *   Low:     green blinks ~3 Hz / 5 s (EXTI4 ISR)
+ *   High:    red blinks 10 Hz / 3 s   (EXTI9_5 ISR, can preempt Low)
  *
- * Timing: SysTick → HAL_GetTick(); main loop schedules work by deadlines.
+ * Motor follows the same active state (always rotating):
+ *   Regular → left  @ 300 pps
+ *   Low     → left  @ 100 pps (rated)
+ *   High    → right @ 500 pps (pull-in)
  */
 
 #include "stm32f4xx_hal.h"
 
-/* ---- LEDs ---- */
 #define LED_GREEN_PIN   GPIO_PIN_12
 #define LED_GREEN_PORT  GPIOA
 #define LED_RED_PIN     GPIO_PIN_15
 #define LED_RED_PORT    GPIOA
 
-/* ---- buttons (active low) ---- */
-#define BTN_GREEN_PIN   GPIO_PIN_4   /* PB4 */
-#define BTN_RED_PIN     GPIO_PIN_5   /* PB5 */
+#define BTN_LO_PIN      GPIO_PIN_4
+#define BTN_HI_PIN      GPIO_PIN_5
 #define BTN_PORT        GPIOB
 
-/* ---- stepper (ULN2003 / 28BYJ-48 style) ---- */
-#define STEP_IN1_PIN    GPIO_PIN_7   /* PA7 */
-#define STEP_IN2_PIN    GPIO_PIN_6   /* PA6 */
-#define STEP_IN3_PIN    GPIO_PIN_5   /* PA5 */
-#define STEP_IN4_PIN    GPIO_PIN_4   /* PA4 */
+#define STEP_IN1_PIN    GPIO_PIN_7
+#define STEP_IN2_PIN    GPIO_PIN_6
+#define STEP_IN3_PIN    GPIO_PIN_5
+#define STEP_IN4_PIN    GPIO_PIN_4
 #define STEP_PORT       GPIOA
 #define STEP_PINS       (STEP_IN1_PIN | STEP_IN2_PIN | STEP_IN3_PIN | STEP_IN4_PIN)
 
-/*
- * LED blink half-periods from repo (toggle interval).
- * Frequency F → T/2 = 1000/(2F) ms
- */
-#define IDLE_HALF_MS    100U   /* 5 Hz  — idle / both */
-#define LO_HALF_MS      167U   /* ~3 Hz — green        */
-#define HI_HALF_MS       50U   /* 10 Hz — red          */
+#define IDLE_HALF_MS    100U   /* regular: 5 Hz  */
+#define LO_HALF_MS      167U   /* low:     ~3 Hz */
+#define HI_HALF_MS       50U   /* high:    10 Hz */
 
-/*
- * Motor step rates in x100 Hz (value / 100 = Hz).
- * Interval ms = 100000 / rate_x100
- */
-#define MOTOR_RED_X100    3000U  /* 30.00 Hz */
-#define MOTOR_GREEN_X100   500U  /*  5.00 Hz */
-#define MOTOR_BOTH_X100   1000U  /* 10.00 Hz */
+#define LO_DURATION_MS  5000U
+#define HI_DURATION_MS  3000U
 
-#define DEBOUNCE_MS       20U
+#define PRIO_EXTI_HI    1U
+#define PRIO_EXTI_LO    2U
+
+/* 28BYJ-48 half-step; 4096 steps/rev → RPM ≈ pps * 60 / 4096 */
+#define MOTOR_REGULAR_PPS  300U
+#define MOTOR_LOW_PPS      100U
+#define MOTOR_HIGH_PPS     500U
 
 typedef enum {
-    MODE_IDLE = 0,
-    MODE_GREEN,
-    MODE_RED,
-    MODE_BOTH,
-} mode_t;
+    STATE_REGULAR = 0,
+    STATE_LOW,
+    STATE_HIGH,
+} app_state_t;
 
 typedef enum {
-    DIR_STOP = 0,
-    DIR_LEFT,
+    DIR_LEFT = 0,
     DIR_RIGHT,
 } direction_t;
 
-/* Half-step sequence: bit3=IN1 … bit0=IN4 */
 static const uint8_t STEP_SEQ[8] = {
-    0x08, /* 1000 */
-    0x0C, /* 1100 */
-    0x04, /* 0100 */
-    0x06, /* 0110 */
-    0x02, /* 0010 */
-    0x03, /* 0011 */
-    0x01, /* 0001 */
-    0x09, /* 1001 */
+    0x08, 0x0C, 0x04, 0x06, 0x02, 0x03, 0x01, 0x09
 };
 
-static mode_t g_mode = MODE_IDLE;
-static direction_t g_dir = DIR_STOP;
-static uint32_t g_step_interval_ms;
+static volatile app_state_t g_state = STATE_REGULAR;
+static volatile uint8_t g_low_active;
+
+static direction_t g_dir = DIR_LEFT;
+static uint32_t g_step_cycles;
+static uint32_t g_next_step_cy;
 static int8_t g_step_idx;
-static uint32_t g_next_step_ms;
 
-static uint32_t g_led_half_ms = IDLE_HALF_MS;
-static uint32_t g_next_led_ms;
-static uint8_t g_led_on;
-
-static uint32_t g_btn_stable_ms;
-static uint8_t g_btn_raw;
-static uint8_t g_btn_stable;
+static uint32_t g_next_idle_ms;
+static uint8_t g_idle_led_on;
 
 static void SystemClock_Config(void);
 static void gpio_init(void);
-static void buttons_update(uint32_t now);
-static void mode_apply(mode_t mode);
-static void leds_update(uint32_t now);
-static void leds_set_level(uint8_t on);
-static void stepper_coils_off(void);
+static void exti_init(void);
+static void dwt_init(void);
+static void busy_delay_ms(uint32_t ms);
+static void blink_for(GPIO_TypeDef *port, uint16_t pin,
+                      uint32_t half_ms, uint32_t duration_ms);
+static void idle_leds_update(uint32_t now);
+static void motor_apply_state(app_state_t state);
 static void stepper_write_phase(uint8_t phase);
-static void stepper_update(uint32_t now);
-static uint32_t motor_interval_ms(uint32_t rate_x100);
+static void stepper_update(void);
 void Error_Handler(void);
 
 int main(void)
 {
     HAL_Init();
     SystemClock_Config();
+    dwt_init();
     gpio_init();
+    exti_init();
 
-    g_btn_stable_ms = HAL_GetTick();
-    mode_apply(MODE_IDLE);
+    g_next_idle_ms = HAL_GetTick();
+    motor_apply_state(STATE_REGULAR);
 
     while (1) {
-        uint32_t now = HAL_GetTick();
-        buttons_update(now);
-        leds_update(now);
-        stepper_update(now);
+        idle_leds_update(HAL_GetTick());
+        stepper_update();
     }
 }
 
-static uint32_t motor_interval_ms(uint32_t rate_x100)
+/* ---------- regular LEDs (timing) ---------- */
+
+static void idle_leds_update(uint32_t now)
 {
-    /* f_Hz = rate_x100 / 100 → T_ms = 1000 / f = 100000 / rate_x100 */
-    return 100000U / rate_x100;
-}
-
-/* ---------- buttons: sample + debounce by timestamp ---------- */
-
-static uint8_t buttons_read_raw(void)
-{
-    uint8_t raw = 0;
-    if (HAL_GPIO_ReadPin(BTN_PORT, BTN_GREEN_PIN) == GPIO_PIN_RESET) {
-        raw |= 1U; /* green */
-    }
-    if (HAL_GPIO_ReadPin(BTN_PORT, BTN_RED_PIN) == GPIO_PIN_RESET) {
-        raw |= 2U; /* red */
-    }
-    return raw;
-}
-
-static mode_t mode_from_buttons(uint8_t stable)
-{
-    switch (stable) {
-    case 1U:
-        return MODE_GREEN;
-    case 2U:
-        return MODE_RED;
-    case 3U:
-        return MODE_BOTH;
-    default:
-        return MODE_IDLE;
-    }
-}
-
-static void buttons_update(uint32_t now)
-{
-    uint8_t raw = buttons_read_raw();
-
-    if (raw != g_btn_raw) {
-        g_btn_raw = raw;
-        g_btn_stable_ms = now;
+    if (g_state != STATE_REGULAR) {
         return;
     }
 
-    if ((now - g_btn_stable_ms) < DEBOUNCE_MS) {
+    if ((int32_t)(now - g_next_idle_ms) < 0) {
         return;
     }
 
-    if (raw == g_btn_stable) {
-        return;
+    g_next_idle_ms += IDLE_HALF_MS;
+    if ((int32_t)(now - g_next_idle_ms) > 0) {
+        g_next_idle_ms = now + IDLE_HALF_MS;
     }
 
-    g_btn_stable = raw;
-    mode_apply(mode_from_buttons(g_btn_stable));
+    g_idle_led_on ^= 1U;
+    HAL_GPIO_WritePin(GPIOA, LED_GREEN_PIN | LED_RED_PIN,
+                      g_idle_led_on ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
-static void mode_apply(mode_t mode)
-{
-    g_mode = mode;
-    g_led_on = 0U;
-    g_next_led_ms = HAL_GetTick();
-    g_next_step_ms = HAL_GetTick();
+/* ---------- DWT wait (ISR-safe; motor keeps stepping) ---------- */
 
-    switch (mode) {
-    case MODE_GREEN:
-        g_led_half_ms = LO_HALF_MS;
+static void dwt_init(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+static void busy_delay_ms(uint32_t ms)
+{
+    uint32_t cycles = (SystemCoreClock / 1000U) * ms;
+    uint32_t start = DWT->CYCCNT;
+    while ((DWT->CYCCNT - start) < cycles) {
+        stepper_update();
+    }
+}
+
+static void blink_for(GPIO_TypeDef *port, uint16_t pin,
+                      uint32_t half_ms, uint32_t duration_ms)
+{
+    uint32_t elapsed = 0;
+    while (elapsed + (2U * half_ms) <= duration_ms) {
+        HAL_GPIO_WritePin(port, pin, GPIO_PIN_SET);
+        busy_delay_ms(half_ms);
+        HAL_GPIO_WritePin(port, pin, GPIO_PIN_RESET);
+        busy_delay_ms(half_ms);
+        elapsed += 2U * half_ms;
+    }
+    HAL_GPIO_WritePin(port, pin, GPIO_PIN_RESET);
+}
+
+/* ---------- motor follows LED active state ---------- */
+
+static void motor_apply_state(app_state_t state)
+{
+    uint32_t pps;
+
+    g_state = state;
+
+    switch (state) {
+    case STATE_LOW:
         g_dir = DIR_LEFT;
-        g_step_interval_ms = motor_interval_ms(MOTOR_GREEN_X100);
+        pps = MOTOR_LOW_PPS;
         break;
-    case MODE_RED:
-        g_led_half_ms = HI_HALF_MS;
+    case STATE_HIGH:
         g_dir = DIR_RIGHT;
-        g_step_interval_ms = motor_interval_ms(MOTOR_RED_X100);
+        pps = MOTOR_HIGH_PPS;
         break;
-    case MODE_BOTH:
-        g_led_half_ms = IDLE_HALF_MS;
+    case STATE_REGULAR:
+    default:
         g_dir = DIR_LEFT;
-        g_step_interval_ms = motor_interval_ms(MOTOR_BOTH_X100);
-        break;
-    default:
-        g_led_half_ms = IDLE_HALF_MS;
-        g_dir = DIR_STOP;
-        g_step_interval_ms = 0U;
-        stepper_coils_off();
+        pps = MOTOR_REGULAR_PPS;
         break;
     }
 
-    leds_set_level(0U);
-}
-
-/* ---------- LEDs: same blink rates as repo, non-blocking ---------- */
-
-static void leds_set_level(uint8_t on)
-{
-    GPIO_PinState level = on ? GPIO_PIN_SET : GPIO_PIN_RESET;
-
-    switch (g_mode) {
-    case MODE_GREEN:
-        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, level);
-        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
-        break;
-    case MODE_RED:
-        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, level);
-        break;
-    case MODE_BOTH:
-    case MODE_IDLE:
-    default:
-        /* both LEDs same phase (idle / both buttons) */
-        HAL_GPIO_WritePin(GPIOA, LED_GREEN_PIN | LED_RED_PIN, level);
-        break;
+    g_step_cycles = SystemCoreClock / pps;
+    if (g_step_cycles == 0U) {
+        g_step_cycles = 1U;
     }
-}
-
-static void leds_update(uint32_t now)
-{
-    if ((int32_t)(now - g_next_led_ms) < 0) {
-        return;
-    }
-
-    g_next_led_ms += g_led_half_ms;
-    if ((int32_t)(now - g_next_led_ms) > 0) {
-        g_next_led_ms = now + g_led_half_ms;
-    }
-
-    g_led_on ^= 1U;
-    leds_set_level(g_led_on);
-}
-
-/* ---------- stepper: own rate, independent of LED timing ---------- */
-
-static void stepper_coils_off(void)
-{
-    HAL_GPIO_WritePin(STEP_PORT, STEP_PINS, GPIO_PIN_RESET);
+    g_next_step_cy = DWT->CYCCNT;
 }
 
 static void stepper_write_phase(uint8_t phase)
@@ -275,19 +204,15 @@ static void stepper_write_phase(uint8_t phase)
                       (phase & 0x01U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
 }
 
-static void stepper_update(uint32_t now)
+static void stepper_update(void)
 {
-    if (g_dir == DIR_STOP || g_step_interval_ms == 0U) {
+    if ((int32_t)(DWT->CYCCNT - g_next_step_cy) < 0) {
         return;
     }
 
-    if ((int32_t)(now - g_next_step_ms) < 0) {
-        return;
-    }
-
-    g_next_step_ms += g_step_interval_ms;
-    if ((int32_t)(now - g_next_step_ms) > 0) {
-        g_next_step_ms = now + g_step_interval_ms;
+    g_next_step_cy += g_step_cycles;
+    if ((int32_t)(DWT->CYCCNT - g_next_step_cy) > 0) {
+        g_next_step_cy = DWT->CYCCNT + g_step_cycles;
     }
 
     if (g_dir == DIR_LEFT) {
@@ -305,17 +230,14 @@ static void stepper_update(uint32_t now)
     stepper_write_phase(STEP_SEQ[g_step_idx]);
 }
 
-/* ---------- GPIO ---------- */
+/* ---------- GPIO + EXTI ---------- */
 
 static void gpio_init(void)
 {
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
+    __HAL_RCC_SYSCFG_CLK_ENABLE();
 
-    /*
-     * PA15 = JTDI, PB4 = NJTRST after reset.
-     * Configuring them as GPIO releases JTAG; SWD (PA13/PA14) stays active.
-     */
     GPIO_InitTypeDef gpio = {0};
 
     gpio.Pin = LED_GREEN_PIN | LED_RED_PIN | STEP_PINS;
@@ -325,13 +247,57 @@ static void gpio_init(void)
     HAL_GPIO_Init(GPIOA, &gpio);
     HAL_GPIO_WritePin(GPIOA, LED_GREEN_PIN | LED_RED_PIN | STEP_PINS, GPIO_PIN_RESET);
 
-    gpio.Pin = BTN_GREEN_PIN | BTN_RED_PIN;
-    gpio.Mode = GPIO_MODE_INPUT;
+    gpio.Pin = BTN_LO_PIN | BTN_HI_PIN;
+    gpio.Mode = GPIO_MODE_IT_FALLING;
     gpio.Pull = GPIO_PULLUP;
     HAL_GPIO_Init(BTN_PORT, &gpio);
 }
 
-/* ---------- Clock: HSI 16 MHz → PLL → 84 MHz ---------- */
+static void exti_init(void)
+{
+    HAL_NVIC_SetPriority(EXTI4_IRQn, PRIO_EXTI_LO, 0);
+    HAL_NVIC_EnableIRQ(EXTI4_IRQn);
+
+    HAL_NVIC_SetPriority(EXTI9_5_IRQn, PRIO_EXTI_HI, 0);
+    HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
+}
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+    busy_delay_ms(20);
+    if (HAL_GPIO_ReadPin(BTN_PORT, GPIO_Pin) != GPIO_PIN_RESET) {
+        return;
+    }
+
+    if (GPIO_Pin == BTN_LO_PIN) {
+        g_low_active = 1U;
+        motor_apply_state(STATE_LOW);
+        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
+        blink_for(LED_GREEN_PORT, LED_GREEN_PIN, LO_HALF_MS, LO_DURATION_MS);
+        g_low_active = 0U;
+        motor_apply_state(STATE_REGULAR);
+    } else if (GPIO_Pin == BTN_HI_PIN) {
+        motor_apply_state(STATE_HIGH);
+        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
+        blink_for(LED_RED_PORT, LED_RED_PIN, HI_HALF_MS, HI_DURATION_MS);
+        /* resume Low if it was preempted, else Regular */
+        motor_apply_state(g_low_active ? STATE_LOW : STATE_REGULAR);
+    }
+
+    __HAL_GPIO_EXTI_CLEAR_IT(GPIO_Pin);
+    g_next_idle_ms = HAL_GetTick();
+    g_idle_led_on = 0U;
+}
+
+void EXTI4_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(BTN_LO_PIN);
+}
+
+void EXTI9_5_IRQHandler(void)
+{
+    HAL_GPIO_EXTI_IRQHandler(BTN_HI_PIN);
+}
 
 static void SystemClock_Config(void)
 {
@@ -348,7 +314,7 @@ static void SystemClock_Config(void)
     osc.PLL.PLLSource = RCC_PLLSOURCE_HSI;
     osc.PLL.PLLM = 16;
     osc.PLL.PLLN = 336;
-    osc.PLL.PLLP = RCC_PLLP_DIV4; /* 84 MHz */
+    osc.PLL.PLLP = RCC_PLLP_DIV4;
     osc.PLL.PLLQ = 7;
     if (HAL_RCC_OscConfig(&osc) != HAL_OK) {
         while (1) {

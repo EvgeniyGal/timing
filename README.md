@@ -1,60 +1,46 @@
-# STM32F401CCU6 — Timing (non-blocking) + stepper
+# STM32F401CCU6 — Timing + EXTI nesting + stepper
 
-Learn **cooperative timing** with `HAL_GetTick()` instead of `HAL_Delay()`.
-A 4-wire stepper is stepped on a schedule; buttons and LEDs share the same loop.
+Combines the **interrupt priority** LED lesson with **non-blocking timing** for
+idle blink / motor steps.
 
 ## Wiring
 
-| Signal        | Pin  | Connection                                      |
-|---------------|------|-------------------------------------------------|
-| Green button  | PB4  | Button to **GND**, internal pull-up             |
-| Red button    | PB5  | Button to **GND**, internal pull-up             |
-| Green LED     | PA12 | LED (+ resistor) to GND                         |
-| Red LED       | PA15 | LED (+ resistor) to GND                         |
-| Stepper IN1   | PA7  | Driver IN1                                      |
-| Stepper IN2   | PA6  | Driver IN2                                      |
-| Stepper IN3   | PA5  | Driver IN3                                      |
-| Stepper IN4   | PA4  | Driver IN4                                      |
+| Signal        | Pin  | Connection                          |
+|---------------|------|-------------------------------------|
+| Button LO     | PB4  | To **GND**, internal pull-up        |
+| Button HI     | PB5  | To **GND**, internal pull-up        |
+| Green LED     | PA12 | LED (+ resistor) to GND             |
+| Red LED       | PA15 | LED (+ resistor) to GND             |
+| Stepper IN1–4 | PA7–PA4 | Driver IN1..IN4                  |
 
-> **Note:** PA15 / PB4 are JTAG pins after reset; firmware reassigns them as
-> GPIO. **SWD** (PA13/PA14) still works.
+## LED / interruption (restored)
 
-## Behavior
+| State | Trigger | LEDs |
+|-------|---------|------|
+| Idle | — | Both blink **5 Hz** (`HAL_GetTick` in main) |
+| Low-priority | PB4 → `EXTI4` | Green **~3 Hz** for **5 s** (inside ISR) |
+| High-priority | PB5 → `EXTI9_5` | Red **10 Hz** for **3 s** (inside ISR) |
 
-| Buttons held | Motor                         | LEDs (repo rates)   |
-|--------------|-------------------------------|---------------------|
-| Neither      | Stop                          | Both blink **5 Hz** |
-| Green        | Left @ **5.00 Hz** (500)      | Green blinks **~3 Hz** |
-| Red          | Right @ **30.00 Hz** (3000)   | Red blinks **10 Hz** |
-| Both         | Left @ **10.00 Hz** (1000)    | Both blink **5 Hz** |
+Press PB5 while PB4’s routine runs — red preempts, then green resumes (NVIC
+priorities 1 vs 2). ISR waits use the **DWT** cycle counter so preemption works.
 
-Motor rates are stored as **x100 Hz** (`3000` → 30.00 Hz). LED blink timing is
-independent (`IDLE_HALF_MS` / `LO_HALF_MS` / `HI_HALF_MS` from the interrupt lesson).
+## Motor — 28BYJ-48 (held buttons, DWT timing)
 
-## Timing idea
+Half-step drive (8-phase), **4096** steps per output revolution (64× gearbox).
 
-`SysTick` fires every 1 ms and `HAL_IncTick()` advances a free-running
-millisecond counter (`HAL_GetTick()`).
+Typical datasheet limits: rated **~100 pps**, pull-in **>500 pps**, pull-out **>900 pps**.
 
-The main loop never waits. It only asks “is it time yet?”:
+| Buttons held | Direction | Rate | ≈ RPM |
+|--------------|-----------|------|-------|
+| Green | Left | **100 pps** (rated) | ~1.5 |
+| Red | Right | **500 pps** (pull-in) | ~7.3 |
+| Both | Left | **300 pps** | ~4.4 |
+| Neither | Stop | — | — |
 
-1. **Buttons** — raw sample must stay unchanged for `DEBOUNCE_MS` before a
-   direction change is accepted.
-2. **Stepper** — when `now >= g_next_step_ms`, advance one phase and set the
-   next deadline to `g_next_step_ms + STEP_INTERVAL_MS`.
-
-That replaces `delay()`: CPU stays free to poll buttons while the motor turns.
+`RPM ≈ pps × 60 / 4096`. Motor stepping also runs inside ISR `busy_delay_ms`.
 
 ## Build & flash
 
 ```bash
 pio run -t upload
-```
-
-## Layout
-
-```
-platformio.ini
-src/main.c
-README.md
 ```
