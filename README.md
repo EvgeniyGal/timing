@@ -1,60 +1,59 @@
-# STM32F401CCU6 — Interrupt Priority Study
+# STM32F401CCU6 — Timing (non-blocking) + stepper
 
-Learn **NVIC preemption** with two EXTI button IRQs and two LEDs.
+Learn **cooperative timing** with `HAL_GetTick()` instead of `HAL_Delay()`.
+A 4-wire stepper is stepped on a schedule; buttons and LEDs share the same loop.
 
 ## Wiring
 
 | Signal        | Pin  | Connection                                      |
 |---------------|------|-------------------------------------------------|
-| Button LO     | PB4  | Button to **GND**, internal pull-up enabled     |
-| Button HI     | PB5  | Button to **GND**, internal pull-up enabled     |
-| Green LED     | PA12 | LED (+ resistor) to GND, pin drives anode       |
-| Red LED       | PA15 | LED (+ resistor) to GND, pin drives anode       |
+| Green button  | PB4  | Button to **GND**, internal pull-up             |
+| Red button    | PB5  | Button to **GND**, internal pull-up             |
+| Green LED     | PA12 | LED (+ resistor) to GND                         |
+| Red LED       | PA15 | LED (+ resistor) to GND                         |
+| Stepper IN1   | PA7  | Driver IN1                                      |
+| Stepper IN2   | PA6  | Driver IN2                                      |
+| Stepper IN3   | PA5  | Driver IN3                                      |
+| Stepper IN4   | PA4  | Driver IN4                                      |
 
-Use ~220–1 kΩ series resistors with the LEDs.
-
-> **Note:** PA15 (JTDI) and PB4 (NJTRST) are JTAG pins after reset. Firmware
-> reconfigures them as GPIO; **SWD** (PA13/PA14) still works for debug/upload.
+> **Note:** PA15 / PB4 are JTAG pins after reset; firmware reassigns them as
+> GPIO. **SWD** (PA13/PA14) still works.
 
 ## Behavior
 
-| State              | Trigger                         | LEDs                         |
-|--------------------|---------------------------------|------------------------------|
-| Idle               | —                               | Both blink **5 Hz**          |
-| Low-priority prog  | Press PB4 → `EXTI4`             | Green blinks **3 Hz** for **5 s** |
-| High-priority prog | Press PB5 → `EXTI9_5`           | Red blinks **10 Hz** for **3 s**  |
+| Buttons held     | Motor        | LEDs        |
+|------------------|--------------|-------------|
+| Green only       | Rotate left  | Green on    |
+| Red only         | Rotate right | Red on      |
+| Both             | Rotate left  | Green on    |
+| Neither          | Stop         | Both off    |
 
-### Nesting experiment
+Step rate: one half-step every **2 ms** (`STEP_INTERVAL_MS`).
 
-1. Press **PB4** — green starts the 5 s / 3 Hz sequence (runs *inside* the ISR).
-2. While green is still blinking, press **PB5**.
-3. Red should take over immediately (3 s / 10 Hz), then green **resumes**.
+## Timing idea
 
-That works because NVIC priorities are:
+`SysTick` fires every 1 ms and `HAL_IncTick()` advances a free-running
+millisecond counter (`HAL_GetTick()`).
 
-| IRQ         | Pin | Preemption priority | Meaning        |
-|-------------|-----|---------------------|----------------|
-| `EXTI9_5`   | PB5 | **1**               | Higher priority |
-| `EXTI4`     | PB4 | **2**               | Lower priority  |
+The main loop never waits. It only asks “is it time yet?”:
 
-(Lower number = higher priority on Cortex-M.)
+1. **Buttons** — raw sample must stay unchanged for `DEBOUNCE_MS` before a
+   direction change is accepted.
+2. **Stepper** — when `now >= g_next_step_ms`, advance one phase and set the
+   next deadline to `g_next_step_ms + STEP_INTERVAL_MS`.
 
-Delays inside ISRs use the **DWT cycle counter** (busy-wait), so timing does not
-depend on SysTick and higher-priority IRQs can still preempt the wait loop.
+That replaces `delay()`: CPU stays free to poll buttons while the motor turns.
 
-## Build & flash (PlatformIO)
+## Build & flash
 
 ```bash
 pio run -t upload
 ```
 
-Needs ST-Link (or change `upload_protocol` in `platformio.ini` to `dfu` for
-USB DFU on Black Pill).
-
-## Project layout
+## Layout
 
 ```
 platformio.ini
-src/main.c      ← all application + EXTI handlers
+src/main.c
 README.md
 ```

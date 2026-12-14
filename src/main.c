@@ -1,167 +1,219 @@
 /**
- * STM32F401CCU6 — EXTI priority / nesting study + UART monitor
+ * STM32F401CCU6 — cooperative timing (no blocking delays)
  *
  * Hardware:
- *   PB4  — button to GND, internal pull-up  → low-priority IRQ  (EXTI4)
- *   PB5  — button to GND, internal pull-up  → high-priority IRQ (EXTI9_5)
- *   PA12 — green LED (active high assumed)
- *   PA15 — red LED   (active high assumed)
- *   PA9  — USART1_TX → USB-UART RX
- *   PA10 — USART1_RX ← USB-UART TX (GND common)
+ *   PB4  — green button to GND, internal pull-up
+ *   PB5  — red button to GND, internal pull-up
+ *   PA12 — green LED
+ *   PA15 — red LED
+ *   PA7  — stepper IN1
+ *   PA6  — stepper IN2
+ *   PA5  — stepper IN3
+ *   PA4  — stepper IN4
  *
- * Serial: 115200 8N1 — one line per state change (current mode only).
+ * Buttons (held):
+ *   green only  → rotate left
+ *   red only    → rotate right
+ *   both        → rotate left
+ *   neither     → stop (coils off)
+ *
+ * Timing: SysTick → HAL_GetTick(); main loop schedules work by deadlines.
  */
 
 #include "stm32f4xx_hal.h"
-#include <string.h>
 
-/* ---- pins ---- */
+/* ---- LEDs ---- */
 #define LED_GREEN_PIN   GPIO_PIN_12
 #define LED_GREEN_PORT  GPIOA
 #define LED_RED_PIN     GPIO_PIN_15
 #define LED_RED_PORT    GPIOA
 
-#define BTN_LO_PIN      GPIO_PIN_4   /* PB4 — lower priority */
-#define BTN_HI_PIN      GPIO_PIN_5   /* PB5 — higher priority */
+/* ---- buttons (active low) ---- */
+#define BTN_GREEN_PIN   GPIO_PIN_4   /* PB4 */
+#define BTN_RED_PIN     GPIO_PIN_5   /* PB5 */
 #define BTN_PORT        GPIOB
 
-/* Blink half-periods (toggle interval) for frequency F: T/2 = 1000/(2F) ms */
-#define IDLE_HALF_MS    100U   /* 5 Hz  */
-#define LO_HALF_MS      167U   /* ~3 Hz */
-#define HI_HALF_MS       50U   /* 10 Hz */
+/* ---- stepper (ULN2003 / 28BYJ-48 style) ---- */
+#define STEP_IN1_PIN    GPIO_PIN_7   /* PA7 */
+#define STEP_IN2_PIN    GPIO_PIN_6   /* PA6 */
+#define STEP_IN3_PIN    GPIO_PIN_5   /* PA5 */
+#define STEP_IN4_PIN    GPIO_PIN_4   /* PA4 */
+#define STEP_PORT       GPIOA
+#define STEP_PINS       (STEP_IN1_PIN | STEP_IN2_PIN | STEP_IN3_PIN | STEP_IN4_PIN)
 
-#define LO_DURATION_MS  5000U
-#define HI_DURATION_MS  3000U
-
-/* NVIC preemption priorities (lower number = higher priority) */
-#define PRIO_EXTI_HI    1U     /* PB5 / EXTI9_5 */
-#define PRIO_EXTI_LO    2U     /* PB4 / EXTI4   */
+#define STEP_INTERVAL_MS   2U   /* time between successive half-steps */
+#define DEBOUNCE_MS       20U
 
 typedef enum {
-    MON_IDLE = 0,
-    MON_EXTI4_ROUTINE,
-    MON_EXTI9_5_ROUTINE,
-} monitor_state_t;
+    DIR_STOP = 0,
+    DIR_LEFT,
+    DIR_RIGHT,
+} direction_t;
 
-static UART_HandleTypeDef huart1;
-static volatile monitor_state_t g_mon_state = MON_IDLE;
-static volatile uint8_t g_exti4_routine_active;
+/* Half-step sequence: bit3=IN1 … bit0=IN4 */
+static const uint8_t STEP_SEQ[8] = {
+    0x08, /* 1000 */
+    0x0C, /* 1100 */
+    0x04, /* 0100 */
+    0x06, /* 0110 */
+    0x02, /* 0010 */
+    0x03, /* 0011 */
+    0x01, /* 0001 */
+    0x09, /* 1001 */
+};
+
+static direction_t g_dir = DIR_STOP;
+static int8_t g_step_idx;
+static uint32_t g_next_step_ms;
+static uint32_t g_btn_stable_ms;
+static uint8_t g_btn_raw;
+static uint8_t g_btn_stable;
 
 static void SystemClock_Config(void);
 static void gpio_init(void);
-static void uart_init(void);
-static void exti_init(void);
-static void dwt_init(void);
-static void busy_delay_ms(uint32_t ms);
-static void blink_for(GPIO_TypeDef *port, uint16_t pin,
-                      uint32_t half_ms, uint32_t duration_ms);
-static void monitor_show_state(monitor_state_t state);
+static void buttons_update(uint32_t now);
+static void direction_apply(direction_t dir);
+static void stepper_coils_off(void);
+static void stepper_write_phase(uint8_t phase);
+static void stepper_update(uint32_t now);
 void Error_Handler(void);
 
 int main(void)
 {
     HAL_Init();
     SystemClock_Config();
-    dwt_init();
     gpio_init();
-    uart_init();
-    exti_init();
-    monitor_show_state(MON_IDLE);
 
-    /* Idle: both LEDs blink together at 5 Hz (same phase) */
+    g_next_step_ms = HAL_GetTick();
+    g_btn_stable_ms = HAL_GetTick();
+    stepper_coils_off();
+    direction_apply(DIR_STOP);
+
     while (1) {
-        HAL_GPIO_WritePin(GPIOA, LED_GREEN_PIN | LED_RED_PIN, GPIO_PIN_SET);
-        HAL_Delay(IDLE_HALF_MS);
-        HAL_GPIO_WritePin(GPIOA, LED_GREEN_PIN | LED_RED_PIN, GPIO_PIN_RESET);
-        HAL_Delay(IDLE_HALF_MS);
+        uint32_t now = HAL_GetTick();
+        buttons_update(now);
+        stepper_update(now);
     }
 }
 
-/* ---------- UART monitor (115200 on USART1 / PA9 TX) ---------- */
+/* ---------- buttons: sample + debounce by timestamp ---------- */
 
-static void uart_init(void)
+static uint8_t buttons_read_raw(void)
 {
-    __HAL_RCC_USART1_CLK_ENABLE();
-
-    GPIO_InitTypeDef gpio = {0};
-    gpio.Pin = GPIO_PIN_9 | GPIO_PIN_10;
-    gpio.Mode = GPIO_MODE_AF_PP;
-    gpio.Pull = GPIO_PULLUP;
-    gpio.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-    gpio.Alternate = GPIO_AF7_USART1;
-    HAL_GPIO_Init(GPIOA, &gpio);
-
-    huart1.Instance = USART1;
-    huart1.Init.BaudRate = 115200;
-    huart1.Init.WordLength = UART_WORDLENGTH_8B;
-    huart1.Init.StopBits = UART_STOPBITS_1;
-    huart1.Init.Parity = UART_PARITY_NONE;
-    huart1.Init.Mode = UART_MODE_TX_RX;
-    huart1.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-    huart1.Init.OverSampling = UART_OVERSAMPLING_16;
-    if (HAL_UART_Init(&huart1) != HAL_OK) {
-        Error_Handler();
+    uint8_t raw = 0;
+    if (HAL_GPIO_ReadPin(BTN_PORT, BTN_GREEN_PIN) == GPIO_PIN_RESET) {
+        raw |= 1U; /* green */
     }
+    if (HAL_GPIO_ReadPin(BTN_PORT, BTN_RED_PIN) == GPIO_PIN_RESET) {
+        raw |= 2U; /* red */
+    }
+    return raw;
 }
 
-static const char *state_line(monitor_state_t state)
+static direction_t direction_from_buttons(uint8_t stable)
 {
-    switch (state) {
-    case MON_IDLE:
-        return "Regular state\r\n";
-    case MON_EXTI4_ROUTINE:
-        return "Low priority interruption is active\r\n";
-    case MON_EXTI9_5_ROUTINE:
-        return "High priority interruption is active\r\n";
-    default:
-        return "Unknown state\r\n";
+    /* both → left; green → left; red → right; none → stop */
+    if (stable == 0U) {
+        return DIR_STOP;
     }
+    if ((stable & 1U) != 0U) {
+        return DIR_LEFT;   /* green alone or both */
+    }
+    return DIR_RIGHT;      /* red only */
 }
 
-static void monitor_show_state(monitor_state_t state)
+static void buttons_update(uint32_t now)
 {
-    static monitor_state_t last = (monitor_state_t)-1;
+    uint8_t raw = buttons_read_raw();
 
-    if (state == last) {
+    if (raw != g_btn_raw) {
+        g_btn_raw = raw;
+        g_btn_stable_ms = now;
         return;
     }
-    last = state;
-    g_mon_state = state;
 
-    const char *line = state_line(state);
-    HAL_UART_Transmit(&huart1, (const uint8_t *)line, (uint16_t)strlen(line), 100);
+    if ((now - g_btn_stable_ms) < DEBOUNCE_MS) {
+        return;
+    }
+
+    if (raw == g_btn_stable) {
+        return;
+    }
+
+    g_btn_stable = raw;
+    direction_apply(direction_from_buttons(g_btn_stable));
 }
 
-/* ---------- DWT busy-wait (works inside ISRs; no SysTick needed) ---------- */
-
-static void dwt_init(void)
+static void direction_apply(direction_t dir)
 {
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
-    DWT->CYCCNT = 0;
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
-}
+    g_dir = dir;
 
-static void busy_delay_ms(uint32_t ms)
-{
-    uint32_t cycles = (SystemCoreClock / 1000U) * ms;
-    uint32_t start = DWT->CYCCNT;
-    while ((DWT->CYCCNT - start) < cycles) {
-        /* higher-priority IRQs can still preempt this wait */
+    switch (dir) {
+    case DIR_LEFT:
+        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_SET);
+        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
+        break;
+    case DIR_RIGHT:
+        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_SET);
+        break;
+    default:
+        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
+        stepper_coils_off();
+        break;
     }
 }
 
-static void blink_for(GPIO_TypeDef *port, uint16_t pin,
-                      uint32_t half_ms, uint32_t duration_ms)
+/* ---------- stepper: advance only when deadline reached ---------- */
+
+static void stepper_coils_off(void)
 {
-    uint32_t elapsed = 0;
-    while (elapsed + (2U * half_ms) <= duration_ms) {
-        HAL_GPIO_WritePin(port, pin, GPIO_PIN_SET);
-        busy_delay_ms(half_ms);
-        HAL_GPIO_WritePin(port, pin, GPIO_PIN_RESET);
-        busy_delay_ms(half_ms);
-        elapsed += 2U * half_ms;
+    HAL_GPIO_WritePin(STEP_PORT, STEP_PINS, GPIO_PIN_RESET);
+}
+
+static void stepper_write_phase(uint8_t phase)
+{
+    HAL_GPIO_WritePin(STEP_PORT, STEP_IN1_PIN,
+                      (phase & 0x08U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(STEP_PORT, STEP_IN2_PIN,
+                      (phase & 0x04U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(STEP_PORT, STEP_IN3_PIN,
+                      (phase & 0x02U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(STEP_PORT, STEP_IN4_PIN,
+                      (phase & 0x01U) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+static void stepper_update(uint32_t now)
+{
+    if (g_dir == DIR_STOP) {
+        return;
     }
-    HAL_GPIO_WritePin(port, pin, GPIO_PIN_RESET);
+
+    if ((int32_t)(now - g_next_step_ms) < 0) {
+        return;
+    }
+
+    /* Schedule next step from the deadline to keep average rate stable */
+    g_next_step_ms += STEP_INTERVAL_MS;
+    if ((int32_t)(now - g_next_step_ms) > 0) {
+        /* fell behind: resync so we do not catch up in a burst */
+        g_next_step_ms = now + STEP_INTERVAL_MS;
+    }
+
+    if (g_dir == DIR_LEFT) {
+        g_step_idx++;
+        if (g_step_idx > 7) {
+            g_step_idx = 0;
+        }
+    } else {
+        g_step_idx--;
+        if (g_step_idx < 0) {
+            g_step_idx = 7;
+        }
+    }
+
+    stepper_write_phase(STEP_SEQ[g_step_idx]);
 }
 
 /* ---------- GPIO ---------- */
@@ -170,7 +222,6 @@ static void gpio_init(void)
 {
     __HAL_RCC_GPIOA_CLK_ENABLE();
     __HAL_RCC_GPIOB_CLK_ENABLE();
-    __HAL_RCC_SYSCFG_CLK_ENABLE();
 
     /*
      * PA15 = JTDI, PB4 = NJTRST after reset.
@@ -178,74 +229,17 @@ static void gpio_init(void)
      */
     GPIO_InitTypeDef gpio = {0};
 
-    gpio.Pin = LED_GREEN_PIN | LED_RED_PIN;
+    gpio.Pin = LED_GREEN_PIN | LED_RED_PIN | STEP_PINS;
     gpio.Mode = GPIO_MODE_OUTPUT_PP;
     gpio.Pull = GPIO_NOPULL;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOA, &gpio);
-    HAL_GPIO_WritePin(GPIOA, LED_GREEN_PIN | LED_RED_PIN, GPIO_PIN_RESET);
+    HAL_GPIO_WritePin(GPIOA, LED_GREEN_PIN | LED_RED_PIN | STEP_PINS, GPIO_PIN_RESET);
 
-    /* Buttons: input + internal pull-up, falling edge = press to GND */
-    gpio.Pin = BTN_LO_PIN | BTN_HI_PIN;
-    gpio.Mode = GPIO_MODE_IT_FALLING;
+    gpio.Pin = BTN_GREEN_PIN | BTN_RED_PIN;
+    gpio.Mode = GPIO_MODE_INPUT;
     gpio.Pull = GPIO_PULLUP;
     HAL_GPIO_Init(BTN_PORT, &gpio);
-}
-
-static void exti_init(void)
-{
-    /* Map EXTI4 → PB4, EXTI5 → PB5 */
-    HAL_NVIC_SetPriority(EXTI4_IRQn, PRIO_EXTI_LO, 0);
-    HAL_NVIC_EnableIRQ(EXTI4_IRQn);
-
-    HAL_NVIC_SetPriority(EXTI9_5_IRQn, PRIO_EXTI_HI, 0);
-    HAL_NVIC_EnableIRQ(EXTI9_5_IRQn);
-}
-
-/* ---------- EXTI callbacks (called from HAL IRQ handlers) ---------- */
-
-void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
-{
-    /* Simple debounce: wait and confirm pin still low (pressed) */
-    busy_delay_ms(20);
-    if (HAL_GPIO_ReadPin(BTN_PORT, GPIO_Pin) != GPIO_PIN_RESET) {
-        return;
-    }
-
-    if (GPIO_Pin == BTN_LO_PIN) {
-        monitor_show_state(MON_EXTI4_ROUTINE);
-        g_exti4_routine_active = 1U;
-
-        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
-        blink_for(LED_GREEN_PORT, LED_GREEN_PIN, LO_HALF_MS, LO_DURATION_MS);
-
-        g_exti4_routine_active = 0U;
-        monitor_show_state(MON_IDLE);
-    } else if (GPIO_Pin == BTN_HI_PIN) {
-        monitor_show_state(MON_EXTI9_5_ROUTINE);
-
-        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
-        blink_for(LED_RED_PORT, LED_RED_PIN, HI_HALF_MS, HI_DURATION_MS);
-
-        if (g_exti4_routine_active) {
-            monitor_show_state(MON_EXTI4_ROUTINE);
-        } else {
-            monitor_show_state(MON_IDLE);
-        }
-    }
-
-    /* Clear any bounce edges queued while we were blinking */
-    __HAL_GPIO_EXTI_CLEAR_IT(GPIO_Pin);
-}
-
-void EXTI4_IRQHandler(void)
-{
-    HAL_GPIO_EXTI_IRQHandler(BTN_LO_PIN);
-}
-
-void EXTI9_5_IRQHandler(void)
-{
-    HAL_GPIO_EXTI_IRQHandler(BTN_HI_PIN);
 }
 
 /* ---------- Clock: HSI 16 MHz → PLL → 84 MHz ---------- */
