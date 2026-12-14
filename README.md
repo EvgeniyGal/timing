@@ -21,14 +21,15 @@ A 4-wire stepper is stepped on a schedule; buttons and LEDs share the same loop.
 
 ## Behavior
 
-| Buttons held     | Motor        | LEDs        |
-|------------------|--------------|-------------|
-| Green only       | Rotate left  | Green on    |
-| Red only         | Rotate right | Red on      |
-| Both             | Rotate left  | Green on    |
-| Neither          | Stop         | Both off    |
+| Buttons held | Motor                         | LEDs (repo rates)   |
+|--------------|-------------------------------|---------------------|
+| Neither      | Stop                          | Both blink **5 Hz** |
+| Green        | Left @ **5.00 Hz** (500)      | Green blinks **~3 Hz** |
+| Red          | Right @ **30.00 Hz** (3000)   | Red blinks **10 Hz** |
+| Both         | Left @ **10.00 Hz** (1000)    | Both blink **5 Hz** |
 
-Step rate: one half-step every **2 ms** (`STEP_INTERVAL_MS`).
+Motor rates are stored as **x100 Hz** (`3000` → 30.00 Hz). LED blink timing is
+independent (`IDLE_HALF_MS` / `LO_HALF_MS` / `HI_HALF_MS` from the interrupt lesson).
 
 ## Timing idea
 

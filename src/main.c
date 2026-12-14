@@ -11,11 +11,11 @@
  *   PA5  — stepper IN3
  *   PA4  — stepper IN4
  *
- * Buttons (held):
- *   green only  → rotate left
- *   red only    → rotate right
- *   both        → rotate left
- *   neither     → stop (coils off)
+ * Buttons (held) — LEDs use original blink rates from interrupt lesson:
+ *   none   → both LEDs blink 5 Hz; motor stop
+ *   green  → green blinks ~3 Hz; motor left  @ 5.00 Hz  (500 x100 Hz)
+ *   red    → red blinks 10 Hz;   motor right @ 30.00 Hz (3000 x100 Hz)
+ *   both   → both LEDs blink 5 Hz; motor left @ 10.00 Hz (1000 x100 Hz)
  *
  * Timing: SysTick → HAL_GetTick(); main loop schedules work by deadlines.
  */
@@ -41,8 +41,30 @@
 #define STEP_PORT       GPIOA
 #define STEP_PINS       (STEP_IN1_PIN | STEP_IN2_PIN | STEP_IN3_PIN | STEP_IN4_PIN)
 
-#define STEP_INTERVAL_MS   2U   /* time between successive half-steps */
+/*
+ * LED blink half-periods from repo (toggle interval).
+ * Frequency F → T/2 = 1000/(2F) ms
+ */
+#define IDLE_HALF_MS    100U   /* 5 Hz  — idle / both */
+#define LO_HALF_MS      167U   /* ~3 Hz — green        */
+#define HI_HALF_MS       50U   /* 10 Hz — red          */
+
+/*
+ * Motor step rates in x100 Hz (value / 100 = Hz).
+ * Interval ms = 100000 / rate_x100
+ */
+#define MOTOR_RED_X100    3000U  /* 30.00 Hz */
+#define MOTOR_GREEN_X100   500U  /*  5.00 Hz */
+#define MOTOR_BOTH_X100   1000U  /* 10.00 Hz */
+
 #define DEBOUNCE_MS       20U
+
+typedef enum {
+    MODE_IDLE = 0,
+    MODE_GREEN,
+    MODE_RED,
+    MODE_BOTH,
+} mode_t;
 
 typedef enum {
     DIR_STOP = 0,
@@ -62,9 +84,16 @@ static const uint8_t STEP_SEQ[8] = {
     0x09, /* 1001 */
 };
 
+static mode_t g_mode = MODE_IDLE;
 static direction_t g_dir = DIR_STOP;
+static uint32_t g_step_interval_ms;
 static int8_t g_step_idx;
 static uint32_t g_next_step_ms;
+
+static uint32_t g_led_half_ms = IDLE_HALF_MS;
+static uint32_t g_next_led_ms;
+static uint8_t g_led_on;
+
 static uint32_t g_btn_stable_ms;
 static uint8_t g_btn_raw;
 static uint8_t g_btn_stable;
@@ -72,10 +101,13 @@ static uint8_t g_btn_stable;
 static void SystemClock_Config(void);
 static void gpio_init(void);
 static void buttons_update(uint32_t now);
-static void direction_apply(direction_t dir);
+static void mode_apply(mode_t mode);
+static void leds_update(uint32_t now);
+static void leds_set_level(uint8_t on);
 static void stepper_coils_off(void);
 static void stepper_write_phase(uint8_t phase);
 static void stepper_update(uint32_t now);
+static uint32_t motor_interval_ms(uint32_t rate_x100);
 void Error_Handler(void);
 
 int main(void)
@@ -84,16 +116,21 @@ int main(void)
     SystemClock_Config();
     gpio_init();
 
-    g_next_step_ms = HAL_GetTick();
     g_btn_stable_ms = HAL_GetTick();
-    stepper_coils_off();
-    direction_apply(DIR_STOP);
+    mode_apply(MODE_IDLE);
 
     while (1) {
         uint32_t now = HAL_GetTick();
         buttons_update(now);
+        leds_update(now);
         stepper_update(now);
     }
+}
+
+static uint32_t motor_interval_ms(uint32_t rate_x100)
+{
+    /* f_Hz = rate_x100 / 100 → T_ms = 1000 / f = 100000 / rate_x100 */
+    return 100000U / rate_x100;
 }
 
 /* ---------- buttons: sample + debounce by timestamp ---------- */
@@ -110,16 +147,18 @@ static uint8_t buttons_read_raw(void)
     return raw;
 }
 
-static direction_t direction_from_buttons(uint8_t stable)
+static mode_t mode_from_buttons(uint8_t stable)
 {
-    /* both → left; green → left; red → right; none → stop */
-    if (stable == 0U) {
-        return DIR_STOP;
+    switch (stable) {
+    case 1U:
+        return MODE_GREEN;
+    case 2U:
+        return MODE_RED;
+    case 3U:
+        return MODE_BOTH;
+    default:
+        return MODE_IDLE;
     }
-    if ((stable & 1U) != 0U) {
-        return DIR_LEFT;   /* green alone or both */
-    }
-    return DIR_RIGHT;      /* red only */
 }
 
 static void buttons_update(uint32_t now)
@@ -141,31 +180,83 @@ static void buttons_update(uint32_t now)
     }
 
     g_btn_stable = raw;
-    direction_apply(direction_from_buttons(g_btn_stable));
+    mode_apply(mode_from_buttons(g_btn_stable));
 }
 
-static void direction_apply(direction_t dir)
+static void mode_apply(mode_t mode)
 {
-    g_dir = dir;
+    g_mode = mode;
+    g_led_on = 0U;
+    g_next_led_ms = HAL_GetTick();
+    g_next_step_ms = HAL_GetTick();
 
-    switch (dir) {
-    case DIR_LEFT:
-        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_SET);
-        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
+    switch (mode) {
+    case MODE_GREEN:
+        g_led_half_ms = LO_HALF_MS;
+        g_dir = DIR_LEFT;
+        g_step_interval_ms = motor_interval_ms(MOTOR_GREEN_X100);
         break;
-    case DIR_RIGHT:
-        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_SET);
+    case MODE_RED:
+        g_led_half_ms = HI_HALF_MS;
+        g_dir = DIR_RIGHT;
+        g_step_interval_ms = motor_interval_ms(MOTOR_RED_X100);
+        break;
+    case MODE_BOTH:
+        g_led_half_ms = IDLE_HALF_MS;
+        g_dir = DIR_LEFT;
+        g_step_interval_ms = motor_interval_ms(MOTOR_BOTH_X100);
         break;
     default:
-        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
-        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
+        g_led_half_ms = IDLE_HALF_MS;
+        g_dir = DIR_STOP;
+        g_step_interval_ms = 0U;
         stepper_coils_off();
+        break;
+    }
+
+    leds_set_level(0U);
+}
+
+/* ---------- LEDs: same blink rates as repo, non-blocking ---------- */
+
+static void leds_set_level(uint8_t on)
+{
+    GPIO_PinState level = on ? GPIO_PIN_SET : GPIO_PIN_RESET;
+
+    switch (g_mode) {
+    case MODE_GREEN:
+        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, level);
+        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, GPIO_PIN_RESET);
+        break;
+    case MODE_RED:
+        HAL_GPIO_WritePin(LED_GREEN_PORT, LED_GREEN_PIN, GPIO_PIN_RESET);
+        HAL_GPIO_WritePin(LED_RED_PORT, LED_RED_PIN, level);
+        break;
+    case MODE_BOTH:
+    case MODE_IDLE:
+    default:
+        /* both LEDs same phase (idle / both buttons) */
+        HAL_GPIO_WritePin(GPIOA, LED_GREEN_PIN | LED_RED_PIN, level);
         break;
     }
 }
 
-/* ---------- stepper: advance only when deadline reached ---------- */
+static void leds_update(uint32_t now)
+{
+    if ((int32_t)(now - g_next_led_ms) < 0) {
+        return;
+    }
+
+    g_next_led_ms += g_led_half_ms;
+    if ((int32_t)(now - g_next_led_ms) > 0) {
+        g_next_led_ms = now + g_led_half_ms;
+    }
+
+    g_led_on ^= 1U;
+    leds_set_level(g_led_on);
+}
+
+/* ---------- stepper: own rate, independent of LED timing ---------- */
 
 static void stepper_coils_off(void)
 {
@@ -186,7 +277,7 @@ static void stepper_write_phase(uint8_t phase)
 
 static void stepper_update(uint32_t now)
 {
-    if (g_dir == DIR_STOP) {
+    if (g_dir == DIR_STOP || g_step_interval_ms == 0U) {
         return;
     }
 
@@ -194,11 +285,9 @@ static void stepper_update(uint32_t now)
         return;
     }
 
-    /* Schedule next step from the deadline to keep average rate stable */
-    g_next_step_ms += STEP_INTERVAL_MS;
+    g_next_step_ms += g_step_interval_ms;
     if ((int32_t)(now - g_next_step_ms) > 0) {
-        /* fell behind: resync so we do not catch up in a burst */
-        g_next_step_ms = now + STEP_INTERVAL_MS;
+        g_next_step_ms = now + g_step_interval_ms;
     }
 
     if (g_dir == DIR_LEFT) {
