@@ -24,20 +24,17 @@ idle blink / motor steps.
 Press PB5 while PB4’s routine runs — red preempts, then green resumes (NVIC
 priorities 1 vs 2). ISR waits use the **DWT** cycle counter so preemption works.
 
-## Motor — 28BYJ-48 (held buttons, DWT timing)
+## Motor — 28BYJ-48 (follows LED active state)
 
-Half-step drive (8-phase), **4096** steps per output revolution (64× gearbox).
+Half-step (4096 steps/rev). Motor **always runs** with the same state as the LEDs:
 
-Typical datasheet limits: rated **~100 pps**, pull-in **>500 pps**, pull-out **>900 pps**.
+| Active state | LEDs | Motor |
+|--------------|------|-------|
+| Regular | Both blink 5 Hz | Left **300 pps** |
+| Low (PB4) | Green ~3 Hz / 5 s | Left **100 pps** |
+| High (PB5) | Red 10 Hz / 3 s | Right **500 pps** |
 
-| Buttons held | Direction | Rate | ≈ RPM |
-|--------------|-----------|------|-------|
-| Green | Left | **100 pps** (rated) | ~1.5 |
-| Red | Right | **500 pps** (pull-in) | ~7.3 |
-| Both | Left | **300 pps** | ~4.4 |
-| Neither | Stop | — | — |
-
-`RPM ≈ pps × 60 / 4096`. Motor stepping also runs inside ISR `busy_delay_ms`.
+If High preempts Low, motor switches to High, then back to Low when High ends.
 
 ## Build & flash
 
